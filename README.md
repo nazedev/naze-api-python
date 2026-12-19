@@ -30,6 +30,7 @@ Lightweight, strictly typed client with native synchronous (`Naze`) and asynchro
 | **HTTP/2 & Connection Pooling** | Powered by `httpx` with automatic connection reuse, redirect handling, and configurable timeouts. |
 | **Dynamic Namespace Dispatch** | Invoke endpoints semantically via `client.<category>.<endpoint>(**kwargs)` with automatic snake_case-to-kebab-case mapping. |
 | **Structured Response Wrapper** | Access response fields via attribute notation (`res.data`) or standard dictionary indexing (`res["data"]`). |
+| **Automatic Origin Failover** | Seamlessly fails over from `https://naze.dev/api/v1` to `https://nazedev-api.hf.space` on edge/tunnel outages (`530`, `520–526`, non-JSON `502–504`, network/timeout errors) across `Naze` (`httpx` / `urllib`) and `AsyncNaze` with 60s sticky cooldown and automatic recovery. |
 | **Typed Exception Hierarchy** | Catch specific failure modes (`AuthenticationError`, `RateLimitError`, `NazeConnectionError`, `NazeApiError`). |
 
 ---
@@ -84,7 +85,9 @@ export NAZE_API_KEY="nz_live_your_api_key_here"
 | :--- | :--- | :--- | :--- |
 | `api_key` | `Optional[str]` | `os.environ.get("NAZE_API_KEY")` | API key attached via `x-api-key`, `apikey` headers, and query fallback. |
 | `base_url` | `str` | `"https://naze.dev/api/v1"` | Base URL for all outgoing API requests. |
-| `timeout` | `float` | `30.0` | Request timeout duration in seconds. |
+| `fallback_base_url` | `Optional[str]` | `"https://nazedev-api.hf.space"` *(auto when using default `naze.dev`)* | Automatic failover origin used when the primary gateway is unreachable (network/timeout error, Cloudflare Tunnel `530`, or non-JSON `502`/`503`/`504`). Pass `None` or `""` to disable. |
+| `fallback_cooldown` | `float` | `60.0` | Sticky cooldown window (seconds) to route directly to the fallback origin after a primary outage before probing `naze.dev` again for automatic recovery. |
+| `timeout` | `float` | `30.0` | Per-attempt request timeout duration in seconds. |
 | `headers` | `Optional[Dict[str, str]]` | `None` | Custom default HTTP headers merged into every request. |
 
 ---

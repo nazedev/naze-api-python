@@ -4,10 +4,11 @@ Main Client classes for Naze API (Synchronous & Asynchronous).
 
 import os
 import json
+import time
 import urllib.parse
 import urllib.request
 import urllib.error
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from .exceptions import (
     NazeError,
@@ -32,7 +33,19 @@ except ImportError:
     HAS_HTTPX = False
 
 DEFAULT_BASE_URL = "https://naze.dev/api/v1"
+DEFAULT_FALLBACK_BASE_URL = "https://nazedev-api.hf.space"
+DEFAULT_FALLBACK_COOLDOWN = 60.0
 DEFAULT_TIMEOUT = 30.0
+
+# Cloudflare Tunnel / Origin unreachable status codes (530 = Error 1033 Argo Tunnel offline)
+_CF_ORIGIN_ERROR_STATUSES = frozenset({520, 521, 522, 523, 524, 525, 526, 530})
+# Gateway errors that trigger failover ONLY when response is non-JSON (Cloudflare/Nginx HTML error)
+_GATEWAY_HTML_ERROR_STATUSES = frozenset({502, 503, 504})
+_DEFAULT_PRIMARY_BASES = frozenset({
+    "https://naze.dev/api/v1",
+    "https://www.naze.dev/api/v1",
+})
+_UNSET: Any = object()
 
 CATEGORIES = [
     "ai", "animals", "anime", "bypass", "create", "developer",
@@ -43,10 +56,49 @@ CATEGORIES = [
 ]
 
 
+def _normalize_base_url(url: str) -> str:
+    return url.strip().rstrip("/")
+
+
+def _resolve_fallback_base_url(base_url: str, fallback_base_url: Any) -> Optional[str]:
+    normalized_primary = _normalize_base_url(base_url)
+
+    # Explicit opt-out via None or empty string
+    if fallback_base_url is None or fallback_base_url == "":
+        return None
+
+    if fallback_base_url is _UNSET:
+        if normalized_primary.lower() in _DEFAULT_PRIMARY_BASES:
+            return DEFAULT_FALLBACK_BASE_URL
+        return None
+
+    normalized_fallback = _normalize_base_url(str(fallback_base_url))
+    if not normalized_fallback or normalized_fallback == normalized_primary:
+        return None
+    return normalized_fallback
+
+
+def _get_header_ci(headers: Dict[str, Any], key: str) -> str:
+    target = key.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target and v is not None:
+            return str(v)
+    return ""
+
+
+def _should_failover_response(status_code: int, headers: Dict[str, Any]) -> bool:
+    if status_code in _CF_ORIGIN_ERROR_STATUSES:
+        return True
+    if status_code in _GATEWAY_HTML_ERROR_STATUSES:
+        content_type = _get_header_ci(headers, "content-type").lower()
+        return "application/json" not in content_type
+    return False
+
+
 class Naze:
     """
-    Synchronous client for the Naze API.
-    
+    Synchronous client for the Naze API with automatic primary-to-fallback failover.
+
     Usage:
         from naze import Naze
 
@@ -61,12 +113,17 @@ class Naze:
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = DEFAULT_TIMEOUT,
         headers: Optional[Dict[str, str]] = None,
+        fallback_base_url: Any = _UNSET,
+        fallback_cooldown: float = DEFAULT_FALLBACK_COOLDOWN,
     ):
         self.api_key = api_key or os.environ.get("NAZE_API_KEY")
-        self.base_url = base_url.rstrip("/")
+        self.base_url = _normalize_base_url(base_url)
+        self.fallback_base_url = _resolve_fallback_base_url(self.base_url, fallback_base_url)
+        self.fallback_cooldown = float(fallback_cooldown) if fallback_cooldown and fallback_cooldown > 0 else 0.0
+        self._primary_unhealthy_until: float = 0.0
         self.timeout = timeout
         self.default_headers = {
-            "User-Agent": "naze-api-python/2.1.1",
+            "User-Agent": "naze-api-python/2.2.0",
             "Accept": "application/json",
             **(headers or {}),
         }
@@ -74,11 +131,10 @@ class Naze:
             self.default_headers["x-api-key"] = self.api_key
             self.default_headers["apikey"] = self.api_key
 
-        # Initialize httpx client if available
+        # Initialize httpx client if available (no fixed base_url so failover shares pooled connections)
         self._httpx_client = None
         if HAS_HTTPX:
             self._httpx_client = httpx.Client(
-                base_url=self.base_url,
                 headers=self.default_headers,
                 timeout=self.timeout,
                 follow_redirects=True,
@@ -89,10 +145,24 @@ class Naze:
         self.authentication = self.auth
         for cat in CATEGORIES:
             setattr(self, cat, BaseService(self, cat))
-        
+
         # Aliases
         self.downloader = self.download
         self.uploader = self.upload
+
+    def _get_ordered_base_urls(self) -> List[str]:
+        if not self.fallback_base_url or self.fallback_base_url == self.base_url:
+            return [self.base_url]
+        if time.monotonic() < self._primary_unhealthy_until:
+            return [self.fallback_base_url, self.base_url]
+        return [self.base_url, self.fallback_base_url]
+
+    def _mark_primary_unhealthy(self) -> None:
+        if self.fallback_cooldown > 0:
+            self._primary_unhealthy_until = time.monotonic() + self.fallback_cooldown
+
+    def _mark_primary_healthy(self) -> None:
+        self._primary_unhealthy_until = 0.0
 
     def request(
         self,
@@ -103,10 +173,10 @@ class Naze:
         data: Optional[Any] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> NazeResponse:
-        """Execute a raw synchronous HTTP request."""
+        """Execute a raw synchronous HTTP request with automatic failover."""
         clean_path = path if path.startswith("/") else f"/{path}"
         all_headers = {**self.default_headers, **(headers or {})}
-        
+
         # Filter None from params and ensure api_key is present in query if needed
         query_params = {}
         if params:
@@ -116,28 +186,79 @@ class Naze:
         if self.api_key and "apikey" not in query_params:
             query_params["apikey"] = self.api_key
 
-        if self._httpx_client is not None:
-            return self._request_httpx(method, clean_path, query_params, json, data, all_headers)
-        return self._request_urllib(method, clean_path, query_params, json, data, all_headers)
+        candidates = self._get_ordered_base_urls()
+        last_conn_err: Optional[Exception] = None
 
-    def _request_httpx(self, method: str, path: str, params: dict, json_body: Any, data: Any, headers: dict) -> NazeResponse:
+        for idx, candidate_base in enumerate(candidates):
+            is_last = idx == len(candidates) - 1
+            try:
+                if self._httpx_client is not None:
+                    status_code, resp_text, resp_headers = self._send_httpx(
+                        candidate_base, method, clean_path, query_params, json, data, all_headers
+                    )
+                else:
+                    status_code, resp_text, resp_headers = self._send_urllib(
+                        candidate_base, method, clean_path, query_params, json, data, all_headers
+                    )
+            except NazeConnectionError as exc:
+                last_conn_err = exc
+                if not is_last:
+                    continue
+                raise
+
+            if not is_last and _should_failover_response(status_code, resp_headers):
+                continue
+
+            if self.fallback_base_url:
+                if candidate_base == self.base_url:
+                    self._mark_primary_healthy()
+                elif (
+                    candidate_base == self.fallback_base_url
+                    and candidates[0] == self.base_url
+                    and not _should_failover_response(status_code, resp_headers)
+                ):
+                    self._mark_primary_unhealthy()
+
+            return self._handle_response(status_code, resp_text, resp_headers)
+
+        raise last_conn_err or NazeConnectionError("All API origins failed")
+
+    def _send_httpx(
+        self,
+        base_url: str,
+        method: str,
+        path: str,
+        params: dict,
+        json_body: Any,
+        data: Any,
+        headers: dict,
+    ) -> Tuple[int, str, Dict[str, Any]]:
         try:
             resp = self._httpx_client.request(
                 method=method.upper(),
-                url=path,
+                url=f"{base_url}{path}",
                 params=params,
                 json=json_body,
                 data=data,
                 headers=headers,
             )
-            return self._handle_response(resp.status_code, resp.text, dict(resp.headers))
+            return resp.status_code, resp.text, dict(resp.headers)
         except httpx.TimeoutException as e:
             raise NazeConnectionError(f"Request timeout after {self.timeout}s: {e}") from e
         except httpx.RequestError as e:
             raise NazeConnectionError(f"Network request failed: {e}") from e
 
-    def _request_urllib(self, method: str, path: str, params: dict, json_body: Any, data: Any, headers: dict) -> NazeResponse:
-        full_url = f"{self.base_url}{path}"
+    def _send_urllib(
+        self,
+        base_url: str,
+        method: str,
+        path: str,
+        params: dict,
+        json_body: Any,
+        data: Any,
+        headers: dict,
+    ) -> Tuple[int, str, Dict[str, Any]]:
+        full_url = f"{base_url}{path}"
         if params:
             full_url += f"?{urllib.parse.urlencode(params)}"
 
@@ -161,12 +282,13 @@ class Naze:
                 status_code = resp.getcode()
                 resp_text = resp.read().decode("utf-8", errors="replace")
                 resp_headers = dict(resp.info())
-                return self._handle_response(status_code, resp_text, resp_headers)
+                return status_code, resp_text, resp_headers
         except urllib.error.HTTPError as e:
             err_text = e.read().decode("utf-8", errors="replace")
-            return self._handle_response(e.code, err_text, dict(e.headers))
-        except urllib.error.URLError as e:
-            raise NazeConnectionError(f"Connection failed: {e.reason}") from e
+            return e.code, err_text, dict(e.headers)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            reason = getattr(e, "reason", e)
+            raise NazeConnectionError(f"Connection failed: {reason}") from e
 
     def _handle_response(self, status_code: int, text: str, headers: dict) -> NazeResponse:
         try:
@@ -178,11 +300,11 @@ class Naze:
             msg = parsed.get("message") or parsed.get("error") or f"HTTP {status_code}"
             if isinstance(msg, dict):
                 msg = msg.get("message") or str(msg)
-            
+
             if status_code in (401, 403):
                 raise AuthenticationError(msg, status_code=status_code, raw_response=parsed)
             elif status_code == 429:
-                retry_after = headers.get("retry-after")
+                retry_after = _get_header_ci(headers, "retry-after")
                 retry_sec = int(retry_after) if retry_after and retry_after.isdigit() else None
                 raise RateLimitError(msg, status_code=status_code, raw_response=parsed, retry_after=retry_sec)
             raise NazeApiError(msg, status_code=status_code, raw_response=parsed)
@@ -228,8 +350,8 @@ class Naze:
 
 class AsyncNaze:
     """
-    Asynchronous client for the Naze API (requires `httpx`).
-    
+    Asynchronous client for the Naze API with automatic primary-to-fallback failover (requires `httpx`).
+
     Usage:
         import asyncio
         from naze import AsyncNaze
@@ -248,6 +370,8 @@ class AsyncNaze:
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = DEFAULT_TIMEOUT,
         headers: Optional[Dict[str, str]] = None,
+        fallback_base_url: Any = _UNSET,
+        fallback_cooldown: float = DEFAULT_FALLBACK_COOLDOWN,
     ):
         if not HAS_HTTPX:
             raise ImportError(
@@ -256,10 +380,13 @@ class AsyncNaze:
             )
 
         self.api_key = api_key or os.environ.get("NAZE_API_KEY")
-        self.base_url = base_url.rstrip("/")
+        self.base_url = _normalize_base_url(base_url)
+        self.fallback_base_url = _resolve_fallback_base_url(self.base_url, fallback_base_url)
+        self.fallback_cooldown = float(fallback_cooldown) if fallback_cooldown and fallback_cooldown > 0 else 0.0
+        self._primary_unhealthy_until: float = 0.0
         self.timeout = timeout
         self.default_headers = {
-            "User-Agent": "naze-api-python/2.1.1",
+            "User-Agent": "naze-api-python/2.2.0",
             "Accept": "application/json",
             **(headers or {}),
         }
@@ -268,7 +395,6 @@ class AsyncNaze:
             self.default_headers["apikey"] = self.api_key
 
         self._httpx_client = httpx.AsyncClient(
-            base_url=self.base_url,
             headers=self.default_headers,
             timeout=self.timeout,
             follow_redirects=True,
@@ -283,6 +409,20 @@ class AsyncNaze:
         self.downloader = self.download
         self.uploader = self.upload
 
+    def _get_ordered_base_urls(self) -> List[str]:
+        if not self.fallback_base_url or self.fallback_base_url == self.base_url:
+            return [self.base_url]
+        if time.monotonic() < self._primary_unhealthy_until:
+            return [self.fallback_base_url, self.base_url]
+        return [self.base_url, self.fallback_base_url]
+
+    def _mark_primary_unhealthy(self) -> None:
+        if self.fallback_cooldown > 0:
+            self._primary_unhealthy_until = time.monotonic() + self.fallback_cooldown
+
+    def _mark_primary_healthy(self) -> None:
+        self._primary_unhealthy_until = 0.0
+
     async def request(
         self,
         method: str,
@@ -292,7 +432,7 @@ class AsyncNaze:
         data: Optional[Any] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> NazeResponse:
-        """Execute a raw asynchronous HTTP request."""
+        """Execute a raw asynchronous HTTP request with automatic failover."""
         clean_path = path if path.startswith("/") else f"/{path}"
         all_headers = {**self.default_headers, **(headers or {})}
 
@@ -304,20 +444,50 @@ class AsyncNaze:
         if self.api_key and "apikey" not in query_params:
             query_params["apikey"] = self.api_key
 
-        try:
-            resp = await self._httpx_client.request(
-                method=method.upper(),
-                url=clean_path,
-                params=query_params,
-                json=json,
-                data=data,
-                headers=all_headers,
-            )
-            return self._handle_response(resp.status_code, resp.text, dict(resp.headers))
-        except httpx.TimeoutException as e:
-            raise NazeConnectionError(f"Request timeout after {self.timeout}s: {e}") from e
-        except httpx.RequestError as e:
-            raise NazeConnectionError(f"Network request failed: {e}") from e
+        candidates = self._get_ordered_base_urls()
+        last_conn_err: Optional[Exception] = None
+
+        for idx, candidate_base in enumerate(candidates):
+            is_last = idx == len(candidates) - 1
+            try:
+                resp = await self._httpx_client.request(
+                    method=method.upper(),
+                    url=f"{candidate_base}{clean_path}",
+                    params=query_params,
+                    json=json,
+                    data=data,
+                    headers=all_headers,
+                )
+                status_code = resp.status_code
+                resp_text = resp.text
+                resp_headers = dict(resp.headers)
+            except httpx.TimeoutException as e:
+                last_conn_err = NazeConnectionError(f"Request timeout after {self.timeout}s: {e}")
+                if not is_last:
+                    continue
+                raise last_conn_err from e
+            except httpx.RequestError as e:
+                last_conn_err = NazeConnectionError(f"Network request failed: {e}")
+                if not is_last:
+                    continue
+                raise last_conn_err from e
+
+            if not is_last and _should_failover_response(status_code, resp_headers):
+                continue
+
+            if self.fallback_base_url:
+                if candidate_base == self.base_url:
+                    self._mark_primary_healthy()
+                elif (
+                    candidate_base == self.fallback_base_url
+                    and candidates[0] == self.base_url
+                    and not _should_failover_response(status_code, resp_headers)
+                ):
+                    self._mark_primary_unhealthy()
+
+            return self._handle_response(status_code, resp_text, resp_headers)
+
+        raise last_conn_err or NazeConnectionError("All API origins failed")
 
     def _handle_response(self, status_code: int, text: str, headers: dict) -> NazeResponse:
         try:
@@ -333,7 +503,7 @@ class AsyncNaze:
             if status_code in (401, 403):
                 raise AuthenticationError(msg, status_code=status_code, raw_response=parsed)
             elif status_code == 429:
-                retry_after = headers.get("retry-after")
+                retry_after = _get_header_ci(headers, "retry-after")
                 retry_sec = int(retry_after) if retry_after and retry_after.isdigit() else None
                 raise RateLimitError(msg, status_code=status_code, raw_response=parsed, retry_after=retry_sec)
             raise NazeApiError(msg, status_code=status_code, raw_response=parsed)
