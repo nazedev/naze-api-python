@@ -9,7 +9,7 @@
 
 **Official Python Client SDK for [Naze API](https://naze.dev).**
 
-Lightweight, strictly typed client with native synchronous (`Naze`) and asynchronous (`AsyncNaze`) support for 1,380+ REST endpoints across 30 categories.
+Lightweight, strictly typed client with native synchronous (`Naze`) and asynchronous (`AsyncNaze`) support for 1,420+ REST endpoints across 30 categories, with full binary media I/O.
 
 [Documentation](https://naze.dev/docs) · [API Reference](https://naze.dev/docs/api) · [PyPI Package](https://pypi.org/project/naze-api/) · [Issue Tracker](https://github.com/nazedev/naze-api-python/issues)
 
@@ -25,13 +25,13 @@ Lightweight, strictly typed client with native synchronous (`Naze`) and asynchro
 
 | Capability | Description |
 | :--- | :--- |
-| **Comprehensive Coverage** | Programmatic access to 1,380+ REST endpoints across 30 domain categories plus API key introspection. |
+| **Comprehensive Coverage** | Programmatic access to 1,420+ REST endpoints across 30 domain categories plus API key introspection via an auto-generated route registry (including multi-segment routes like `client.ai.aiart_image` and `client.education.nasa_apod_date`). |
+| **Full Media Input & Output** | Preserves untouched binary `bytes` (`.content`, `bytes(res)`, `.save()`, `.to_data_uri()`) for image/audio/video responses and supports multipart/JSON uploads from `bytes`, `Path`, `NazeFile`, file streams, tuples, Data URIs, or URLs (both `httpx` and stdlib `urllib`). |
 | **Dual Sync & Async Architecture** | Use `Naze` for synchronous scripts or `AsyncNaze` for non-blocking `asyncio` applications. |
 | **HTTP/2 & Connection Pooling** | Powered by `httpx` with automatic connection reuse, redirect handling, and configurable timeouts. |
-| **Dynamic Namespace Dispatch** | Invoke endpoints semantically via `client.<category>.<endpoint>(**kwargs)` with automatic snake_case-to-kebab-case mapping. |
-| **Structured Response Wrapper** | Access response fields via attribute notation (`res.data`) or standard dictionary indexing (`res["data"]`). |
-| **Automatic Origin Failover** | Seamlessly fails over from `https://naze.dev/api/v1` to `https://nazedev-api.hf.space` on edge/tunnel outages (`530`, `520–526`, non-JSON `502–504`, network/timeout errors) across `Naze` (`httpx` / `urllib`) and `AsyncNaze` with 60s sticky cooldown and automatic recovery. |
-| **Typed Exception Hierarchy** | Catch specific failure modes (`AuthenticationError`, `RateLimitError`, `NazeConnectionError`, `NazeApiError`). |
+| **Structured Response Wrapper** | Access response fields via `res.result`, `res.data`, `res.request_id`, attribute notation, or dictionary indexing. |
+| **Write-Safe Automatic Failover** | Seamlessly fails over from `https://naze.dev/api/v1` to `https://nazedev-api.hf.space` on edge/tunnel outages (`530`, `520–526`, non-JSON `502–504`, connect errors) with 60s sticky cooldown and write-safe timeout handling (never replays timed-out `POST` writes). |
+| **Rich Exception Hierarchy** | Catch specific failures (`ValidationError`, `AuthenticationError`, `NotFoundError`, `RateLimitError`, `UpstreamError`, `NazeTimeoutError`, `NazeConnectionError`, `NazeApiError`) with `code`, `target`, `details`, `request_id`, and `upstream_status`. |
 
 ---
 
@@ -87,7 +87,7 @@ export NAZE_API_KEY="nz_live_your_api_key_here"
 | `base_url` | `str` | `"https://naze.dev/api/v1"` | Base URL for all outgoing API requests. |
 | `fallback_base_url` | `Optional[str]` | `"https://nazedev-api.hf.space"` *(auto when using default `naze.dev`)* | Automatic failover origin used when the primary gateway is unreachable (network/timeout error, Cloudflare Tunnel `530`, or non-JSON `502`/`503`/`504`). Pass `None` or `""` to disable. |
 | `fallback_cooldown` | `float` | `60.0` | Sticky cooldown window (seconds) to route directly to the fallback origin after a primary outage before probing `naze.dev` again for automatic recovery. |
-| `timeout` | `float` | `30.0` | Per-attempt request timeout duration in seconds. |
+| `timeout` | `float` | `60.0` | Per-attempt request timeout duration in seconds. |
 | `headers` | `Optional[Dict[str, str]]` | `None` | Custom default HTTP headers merged into every request. |
 
 ---
@@ -154,24 +154,34 @@ if __name__ == "__main__":
 
 ---
 
-## Working with Responses (`NazeResponse`)
+## Working with Responses & Media (`NazeResponse` / `NazeFile`)
 
-Every endpoint call returns a `NazeResponse` instance that supports both attribute access and standard dictionary operations.
+Every endpoint call returns a `NazeResponse` instance supporting both JSON unwrapping (`res.result`, `res.data`, `res.request_id`) and untouched binary media (`res.is_media`, `res.content`, `res.save()`).
 
 ```python
-res = client.tools.whois(domain="naze.dev")
+from pathlib import Path
+from naze import Naze, NazeFile
 
-# HTTP metadata
-print(res.status_code)   # 200
-print(res.success)       # True
-print(res.headers)       # Response headers dict
+with Naze(api_key="YOUR_API_KEY") as client:
+    # 1. Structured JSON response
+    res = client.tools.whois(domain="naze.dev")
+    print(res.status_code, res.success, res.request_id)
+    print(res.result)
 
-# Attribute (dot) access
-print(res.data)
+    # 2. Binary image / audio output
+    img = client.create.brat(text="hello python")
+    assert img.is_media
+    print(img.mime_type, img.size, img.filename)
+    img.save("out/brat.png")
 
-# Dictionary access and full raw JSON
-print(res["success"])
-raw_dict = res.json()
+    audio = client.tools.tts(text="Halo Naze API", lang="id")
+    audio.save("out/voice.mp3")
+
+    # 3. Upload media via Path, bytes, BytesIO, NazeFile, or remote URL
+    up1 = client.upload.uguuse(file=Path("out/brat.png"))
+    up2 = client.upload.top4top(file=NazeFile.from_bytes(img.content, filename="brat.png"))
+    up3 = client.upload.uguuse(url="https://example.com/photo.jpg")
+    print(up1.result.url, up2.result.url, up3.result.url)
 ```
 
 ### Direct Low-Level Requests
@@ -198,24 +208,36 @@ All SDK exceptions inherit from `NazeError`, allowing granular handling of authe
 ```python
 from naze import (
     Naze,
+    ValidationError,
     AuthenticationError,
+    NotFoundError,
     RateLimitError,
+    UpstreamError,
     NazeApiError,
+    NazeTimeoutError,
     NazeConnectionError,
 )
 
 with Naze(api_key="YOUR_API_KEY") as client:
     try:
         res = client.download.tiktok(url="https://www.tiktok.com/@user/video/123")
-        print(res.data)
+        print(res.result)
+    except ValidationError as exc:
+        print(f"Invalid input [{exc.code}] target={exc.target}: {exc.message}")
     except AuthenticationError as exc:
         print(f"Authentication failed [{exc.status_code}]: {exc.message}")
+    except NotFoundError as exc:
+        print(f"Not found: {exc.message}")
     except RateLimitError as exc:
         print(f"Rate limit exceeded. Retry after {exc.retry_after} seconds.")
+    except UpstreamError as exc:
+        print(f"Upstream error [{exc.upstream_status or exc.status_code}] req={exc.request_id}: {exc.message}")
     except NazeApiError as exc:
         print(f"API error [{exc.status_code}]: {exc.message}")
+    except NazeTimeoutError as exc:
+        print(f"Timed out after {exc.timeout}s: {exc}")
     except NazeConnectionError as exc:
-        print(f"Network or timeout error: {exc}")
+        print(f"Network error: {exc}")
 ```
 
 ### Exception Hierarchy
@@ -223,10 +245,14 @@ with Naze(api_key="YOUR_API_KEY") as client:
 | Exception Class | Parent Class | Trigger Condition | Key Attributes |
 | :--- | :--- | :--- | :--- |
 | `NazeError` | `Exception` | Base class for all SDK exceptions. | — |
-| `NazeApiError` | `NazeError` | Server returned any non-2xx HTTP response. | `status_code`, `message`, `code`, `raw_response` |
-| `AuthenticationError` | `NazeApiError` | HTTP `401 Unauthorized` or `403 Forbidden`. | `status_code`, `message`, `raw_response` |
-| `RateLimitError` | `NazeApiError` | HTTP `429 Too Many Requests`. | `status_code`, `message`, `retry_after`, `raw_response` |
-| `NazeConnectionError` | `NazeError` | DNS failure, socket error, or request timeout. | — |
+| `NazeApiError` | `NazeError` | Server returned non-2xx HTTP status or `{ "success": false }`. | `status_code`, `upstream_status`, `code`, `message`, `target`, `details`, `request_id`, `raw_response` |
+| `ValidationError` | `NazeApiError` | HTTP `400 Bad Request` or `422 Unprocessable Entity`. | `code`, `target`, `details`, `request_id` |
+| `AuthenticationError` | `NazeApiError` | HTTP `401 Unauthorized` or `403 Forbidden`. | `status_code`, `code`, `message`, `request_id` |
+| `NotFoundError` | `NazeApiError` | HTTP `404 Not Found`. | `status_code`, `message`, `request_id` |
+| `RateLimitError` | `NazeApiError` | HTTP `429 Too Many Requests`. | `retry_after`, `code`, `message`, `request_id` |
+| `UpstreamError` | `NazeApiError` | Upstream `502`/`503`/`504` (including Cloudflare wire `500` + `X-Upstream-Status`). | `status_code`, `upstream_status`, `code`, `request_id` |
+| `NazeConnectionError` | `NazeError` | DNS failure, socket error, or connection reset. | `url` |
+| `NazeTimeoutError` | `NazeConnectionError` | Request exceeded configured `timeout`. | `timeout`, `url` |
 
 > [!WARNING]
 > When catching `RateLimitError`, always inspect `exc.retry_after` (in seconds) before scheduling a retry to avoid repeated throttling.
