@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "naze-api"
-version = "2.2.0"
+version = "2.3.0"
 description = "Official Python Client SDK for Naze API (https://naze.dev)"
 readme = "README.md"
 requires-python = ">=3.8"
-license = { text = "ISC" }
+license = "ISC"
 authors = [
     { name = "nazedev", email = "devnaze@gmail.com" }
 ]
@@ -26,7 +26,6 @@ keywords = [
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: ISC License (ISCL)",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.8",
     "Programming Language :: Python :: 3.9",
