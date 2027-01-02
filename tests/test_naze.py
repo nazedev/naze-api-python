@@ -542,6 +542,68 @@ class TestNazeSDK(unittest.TestCase):
 
         asyncio.run(run_async_checks())
 
+    def test_cloudflare_json_502_triggers_failover_sync_and_async(self):
+        cf_json_502 = json.dumps({
+            "type": "https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-502/",
+            "title": "Error 502: Bad gateway",
+            "status": 502,
+            "detail": "The origin web server returned an invalid or incomplete response to Cloudflare.",
+            "error_code": 502,
+            "error_name": "origin_bad_gateway",
+            "error_category": "origin",
+            "ray_id": "a734289b985537b5",
+            "zone": "naze.dev",
+            "cloudflare_error": True,
+            "retryable": True,
+            "retry_after": 60,
+        })
+
+        # 1. Sync Naze: Cloudflare JSON 502 -> fails over to HF Space
+        calls = []
+
+        def cf_502_then_ok(method, url, **kwargs):
+            calls.append(url)
+            if url.startswith(DEFAULT_BASE_URL):
+                return _make_httpx_response(502, cf_json_502, "application/json; charset=utf-8", {"retry-after": "60"})
+            return _make_httpx_response(200, '{"success": true, "code": 200, "result": {"name": "Indonesia"}}')
+
+        with Naze(api_key="nz_live_cfjson", fallback_cooldown=60.0) as client:
+            client._httpx_client.request = MagicMock(side_effect=cf_502_then_ok)
+            res = client.games.tebakbendera()
+            self.assertTrue(res.success)
+            self.assertEqual(res.result.name, "Indonesia")
+            self.assertEqual(calls, [
+                f"{DEFAULT_BASE_URL}/games/tebakbendera",
+                f"{DEFAULT_FALLBACK_BASE_URL}/games/tebakbendera",
+            ])
+
+        # 2. Fallback disabled: Cloudflare JSON 502 surfaces RFC 7807 `detail` message
+        with Naze(api_key="nz_live_cfjson", fallback_base_url=None) as client:
+            client._httpx_client.request = MagicMock(
+                return_value=_make_httpx_response(502, cf_json_502, "application/json; charset=utf-8")
+            )
+            with self.assertRaises(UpstreamError) as ctx:
+                client.games.tebakbendera()
+            self.assertIn("origin web server", ctx.exception.message)
+
+        # 3. AsyncNaze: Cloudflare JSON 502 -> fails over to HF Space
+        async def run_async_cf():
+            acalls = []
+
+            async def async_cf_502_then_ok(method, url, **kwargs):
+                acalls.append(url)
+                if url.startswith(DEFAULT_BASE_URL):
+                    return _make_httpx_response(502, cf_json_502, "application/json; charset=utf-8")
+                return _make_httpx_response(200, '{"success": true, "result": {"ok": True}}'.replace("True", "true"))
+
+            async with AsyncNaze(api_key="nz_live_cfjson", fallback_cooldown=60.0) as aclient:
+                aclient._httpx_client.request = AsyncMock(side_effect=async_cf_502_then_ok)
+                r = await aclient.games.tebakbendera()
+                self.assertTrue(r.success)
+                self.assertEqual(len(acalls), 2)
+
+        asyncio.run(run_async_cf())
+
 
 if __name__ == "__main__":
     unittest.main()

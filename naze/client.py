@@ -97,12 +97,42 @@ def _get_header_ci(headers: Dict[str, Any], key: str) -> str:
     return ""
 
 
-def _should_failover_response(status_code: int, headers: Dict[str, Any]) -> bool:
+def _is_cloudflare_json_error(parsed: Any) -> bool:
+    if not isinstance(parsed, dict):
+        return False
+    # Never failover a genuine Naze API backend JSON error envelope
+    if isinstance(parsed.get("success"), bool):
+        return False
+    if parsed.get("cloudflare_error") is True:
+        return True
+    err_type = parsed.get("type")
+    if isinstance(err_type, str) and "developers.cloudflare.com" in err_type.lower():
+        return True
+    if isinstance(parsed.get("ray_id"), str) and (
+        parsed.get("error_category") in ("origin", "cloudflare")
+        or isinstance(parsed.get("error_name"), str)
+    ):
+        return True
+    return False
+
+
+def _should_failover_response(
+    status_code: int,
+    headers: Dict[str, Any],
+    raw_bytes: Optional[bytes] = None,
+) -> bool:
     if status_code in _CF_ORIGIN_ERROR_STATUSES:
         return True
     if status_code in _GATEWAY_HTML_ERROR_STATUSES:
         content_type = _get_header_ci(headers, "content-type")
-        return not is_json_content_type(content_type)
+        if not is_json_content_type(content_type):
+            return True
+        if raw_bytes:
+            try:
+                parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                return True
+            return _is_cloudflare_json_error(parsed)
     return False
 
 
@@ -155,7 +185,10 @@ def _raise_api_error(status_code: int, parsed: Any, headers: Dict[str, Any]) -> 
             if raw_err.isupper() and "_" in raw_err:
                 err_code = raw_err
         else:
-            msg = parsed.get("message")
+            msg = parsed.get("message") or parsed.get("detail") or parsed.get("title")
+
+        if not msg:
+            msg = parsed.get("detail") or parsed.get("title")
 
         meta = parsed.get("meta")
         if isinstance(meta, dict) and isinstance(meta.get("requestId"), str):
@@ -269,7 +302,7 @@ class Naze:
         self._primary_unhealthy_until: float = 0.0
         self.timeout = timeout
         self.default_headers = {
-            "User-Agent": "naze-api-python/2.3.0",
+            "User-Agent": "naze-api-python/2.3.1",
             "Accept": "application/json, */*;q=0.8",
             **(headers or {}),
         }
@@ -356,7 +389,7 @@ class Naze:
                     continue
                 raise
 
-            if not is_last and _should_failover_response(status_code, resp_headers):
+            if not is_last and _should_failover_response(status_code, resp_headers, resp_bytes):
                 continue
 
             if self.fallback_base_url:
@@ -365,7 +398,7 @@ class Naze:
                 elif (
                     candidate_base == self.fallback_base_url
                     and candidates[0] == self.base_url
-                    and not _should_failover_response(status_code, resp_headers)
+                    and not _should_failover_response(status_code, resp_headers, resp_bytes)
                 ):
                     self._mark_primary_unhealthy()
 
@@ -542,7 +575,7 @@ class AsyncNaze:
         self._primary_unhealthy_until: float = 0.0
         self.timeout = timeout
         self.default_headers = {
-            "User-Agent": "naze-api-python/2.3.0",
+            "User-Agent": "naze-api-python/2.3.1",
             "Accept": "application/json, */*;q=0.8",
             **(headers or {}),
         }
@@ -648,7 +681,7 @@ class AsyncNaze:
                     continue
                 raise last_conn_err from e
 
-            if not is_last and _should_failover_response(status_code, resp_headers):
+            if not is_last and _should_failover_response(status_code, resp_headers, resp_bytes):
                 continue
 
             if self.fallback_base_url:
@@ -657,7 +690,7 @@ class AsyncNaze:
                 elif (
                     candidate_base == self.fallback_base_url
                     and candidates[0] == self.base_url
-                    and not _should_failover_response(status_code, resp_headers)
+                    and not _should_failover_response(status_code, resp_headers, resp_bytes)
                 ):
                     self._mark_primary_unhealthy()
 

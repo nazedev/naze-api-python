@@ -25,7 +25,7 @@ from .exceptions import (
 from .media import NazeFile, detect_media_type
 from .response import NazeResponse
 
-__version__ = "2.3.0"
+__version__ = "2.3.1"
 __all__ = [
     "Naze",
     "AsyncNaze",
